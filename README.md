@@ -48,6 +48,10 @@ For Zello Work network:
 - TGID_to_play: Only used when audio_source is set to "UDP". When TGID_in_stream is set to true, the integer in this field specifies which talkgroup ID will be streamed. Default 70000
 - UDP_PORT: Only used when audio_source is set to "UDP". UDP port to listen for oncompressed PCM audio on.  Audio received on this port will be compressed and streamed to Zello. Default 9123
 - zello_work_account_name: Use only when streaming to a ZelloWork account. Include just the zellowork subdomain name here. If you access your zello work account at https://zellostream.zellowork.com, your subdomain would just be zellostream. If left blank, the public zello network will be used.
+- playback_buffer_ms: Jitter buffer for Zello -> radio audio. Incoming audio is held this long before playback starts so late network packets don't become gaps on the air. Short network stalls are filled with silence. Default 200
+- ptt_lead_in_ms: Minimum time between keying PTT and the start of audio, so the radio is transmitting (and receivers have opened) before the first word. The jitter buffer wait counts toward it; extra silence is only added if this is longer than playback_buffer_ms. Default 0
+- ptt_tail_ms: Silence played after the last audio before PTT is released, so the end of the last word leaves the sound card. Applied before ptt_off_delay. Default 100
+- radio_tx_highpass_hz: High-pass filter on Zello -> radio audio (e.g. 300). Removes bass that muddies FM voice, wastes deviation and sits on top of CTCSS/DPL. 0 disables. Default 0
 - usb_buzz_cancel: When true, removes the 1 kHz USB frame buzz (plus harmonics) that CM108-based interfaces such as the Repeater Builder RIM Lite / RIM Max add to the sound card input. Works by subtracting a running average of the repeating 1 ms pattern, so voice is left essentially untouched. Requires audio_input_sample_rate to be a multiple of usb_buzz_hz (use 48000). Default false
 - usb_buzz_hz: Repetition rate of the noise to cancel. Default 1000
 - usb_buzz_time_constant: How quickly (seconds) the canceller learns the noise pattern. Longer = narrower notches. Default 0.25

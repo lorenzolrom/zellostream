@@ -7,13 +7,14 @@ import time
 import logging
 import shlex
 import pyaudio
-from numpy import frombuffer, array, repeat, short, concatenate, zeros, clip, rint, arange, where
+from numpy import frombuffer, array, repeat, short, concatenate, zeros, clip, rint, arange, where, sinc, blackman, convolve
 import opuslib
 from Crypto.PublicKey import RSA
 from Crypto.Signature import pkcs1_15
 from Crypto.Hash import SHA256
 import base64
-from threading import Thread, RLock, Event, Timer
+from threading import Thread, RLock, Event, Timer, Condition
+from collections import deque
 import queue
 import os
 import soxr
@@ -185,6 +186,11 @@ def get_config():
     config["cor_serial_port"] = configdata.get("cor_serial_port")  # optional; when set, use CTS instead of VOX
     config["cor_cts_invert"] = configdata.get("cor_cts_invert", False)  # invert CTS logic if needed
     config["cor_cts_debounce_ms"] = int(configdata.get("cor_cts_debounce_ms", 30))
+    # Zello -> radio playback
+    config["playback_buffer_ms"] = configdata.get("playback_buffer_ms", 200)  # jitter buffer
+    config["ptt_lead_in_ms"] = configdata.get("ptt_lead_in_ms", 0)  # silence after PTT before audio
+    config["ptt_tail_ms"] = configdata.get("ptt_tail_ms", 100)  # silence after audio before PTT off
+    config["radio_tx_highpass_hz"] = configdata.get("radio_tx_highpass_hz", 0)  # 0 = off
     # optional: cancel the 1 kHz USB frame buzz that CM108-based RIMs add to the input
     config["usb_buzz_canceller"] = None
     if configdata.get("usb_buzz_cancel", False):
@@ -752,20 +758,138 @@ def start_cor_watch(config):
     return th, own_handle
 
 
+class HighPassFIR:
+    """Streaming linear-phase high-pass (windowed sinc). Used on Zello->radio
+    audio to strip the bass below ~300 Hz: it muddies FM voice, wastes
+    deviation, and lands on top of the radio's own CTCSS/DPL."""
+
+    def __init__(self, sample_rate, cutoff_hz):
+        taps = int(sample_rate * 0.025) | 1  # ~25 ms, odd -> ~220 Hz transition at 16 kHz
+        n = arange(taps) - (taps - 1) / 2
+        fc = cutoff_hz / sample_rate
+        lowpass = 2 * fc * sinc(2 * fc * n) * blackman(taps)
+        lowpass /= lowpass.sum()
+        self.h = -lowpass
+        self.h[(taps - 1) // 2] += 1.0
+        self.state = zeros(taps - 1)
+
+    def process(self, x):
+        buf = concatenate([self.state, x])
+        self.state = buf[-len(self.state):]
+        return convolve(buf, self.h, mode="valid")
+
+
 class IncomingAudioHandler:
-    """Decodes+plays a Zello->radio stream and drives PTT. Owned by the
-    reader thread, except the PTT-off release which runs on its own Timer
-    thread so a slow ptt_off_delay never blocks the reader from noticing
-    the next incoming stream."""
+    """Decodes+plays a Zello->radio stream and drives PTT.
+
+    The reader thread decodes each packet and queues it. A separate playback
+    thread feeds the sound card from that queue, so network jitter is
+    absorbed by a small buffer (playback_buffer_ms) instead of turning into
+    gaps on the air. On a new stream PTT goes on first, and ptt_lead_in_ms of
+    silence is played before the audio so the radio is up (and receivers
+    open) before the first word. PTT is released only after the queue has
+    played out, plus ptt_tail_ms so the last syllable leaves the sound card."""
+
+    BLOCK_SECONDS = 0.02  # playback write size
+    MAX_BUFFER_SECONDS = 2.0  # cap on queued audio; oldest is dropped beyond this
 
     def __init__(self, config, audio_output_stream):
         self.config = config
         self.audio_output_stream = audio_output_stream
         self.decoder = None
         self.resampler = None
+        self.highpass = None
         self.zello_chunk = None
         self._lock = RLock()
         self._ptt_off_timer = None
+
+        self.out_rate = int(config["audio_output_sample_rate"])
+        self.channels = max(1, int(config["audio_output_channels"]))
+        self.block = int(self.out_rate * self.BLOCK_SECONDS) * self.channels
+        self._cond = Condition()
+        self._queue = deque()
+        self._queued = 0  # samples (interleaved) in _queue
+        self._state = "idle"  # idle | buffering | playing
+        self._ending = False
+        self._start_target = 0
+        self._underruns = 0
+        self._stop = Event()
+        self._player = Thread(target=self._playback_run, name="playback", daemon=True)
+        self._player.start()
+
+    def _samples(self, ms):
+        return int(self.out_rate * ms / 1000.0) * self.channels
+
+    def _push(self, audio):
+        """Queue int16 interleaved samples for playback. Caller holds _cond."""
+        if len(audio) == 0:
+            return
+        self._queue.append(audio)
+        self._queued += len(audio)
+        limit = self._samples(self.MAX_BUFFER_SECONDS * 1000) + self._start_target
+        while self._queued > limit and len(self._queue) > 1:
+            self._queued -= len(self._queue.popleft())
+
+    def _take(self, n):
+        """Pop up to n samples from the queue. Caller holds _cond."""
+        parts, got = [], 0
+        while self._queue and got < n:
+            head = self._queue[0]
+            need = n - got
+            if len(head) <= need:
+                parts.append(self._queue.popleft())
+                got += len(head)
+            else:
+                parts.append(head[:need])
+                self._queue[0] = head[need:]
+                got += need
+        self._queued -= got
+        return concatenate(parts) if len(parts) > 1 else parts[0]
+
+    def _playback_run(self):
+        silence = zeros(self.block, dtype=short)
+        while not self._stop.is_set():
+            release = False
+            with self._cond:
+                while not self._stop.is_set() and (
+                        self._state == "idle" or
+                        (self._state == "buffering" and self._queued < self._start_target and not self._ending)):
+                    self._cond.wait(0.5)
+                if self._stop.is_set():
+                    break
+                self._state = "playing"
+                if self._queued:
+                    chunk = self._take(self.block)
+                elif self._ending:
+                    self._state = "idle"
+                    self._ending = False
+                    release = True
+                    chunk = None
+                else:
+                    chunk = silence  # network is late: keep the device fed instead of underrunning
+                    self._underruns += 1
+            if release:
+                tail = zeros(self._samples(self.config.get("ptt_tail_ms", 100)), dtype=short)
+                self._write(tail)
+                if self._underruns:
+                    LOG.info("playback: filled %d x %d ms of late audio with silence",
+                             self._underruns, int(self.BLOCK_SECONDS * 1000))
+                with self._cond:
+                    # A new stream may have started during the tail; it asserts PTT
+                    # under this same lock, so only release if we're still idle.
+                    if self._state == "idle":
+                        self._schedule_ptt_release()
+                continue
+            self._write(chunk)
+
+    def _write(self, audio):
+        if len(audio) == 0:
+            return
+        try:
+            self.audio_output_stream.write(audio.tobytes())
+        except Exception as ex:
+            LOG.error("Playback write error: %s", ex)
+            self._stop.wait(self.BLOCK_SECONDS)
 
     def _destroy_decoder(self):
         # opuslib decoder states are raw ctypes pointers with no
@@ -790,12 +914,29 @@ class IncomingAudioHandler:
         self._destroy_decoder()
         self.zello_chunk = (sample_rate * packet_duration) // 1000
         self.decoder = create_decoder(sample_rate)
-        self.resampler = Resampler(sample_rate, self.config["audio_output_sample_rate"])
+        self.resampler = Resampler(sample_rate, self.out_rate)
+        hp = self.config.get("radio_tx_highpass_hz", 0)
+        self.highpass = HighPassFIR(sample_rate, hp) if hp else None
         LOG.info(
             "start of bytes stream: sample_rate: %d frames_per_buffer: %d frame_duration: %d packet_duration: %d",
             sample_rate, frames_per_buffer, frame_duration, packet_duration
         )
-        self._assert_ptt()
+        with self._cond:
+            self._assert_ptt()
+            self._ending = False
+            if self._state == "idle":
+                # Fresh key-up. PTT is already on while the jitter buffer fills,
+                # so that wait counts toward the lead-in; only pad with silence
+                # if the lead-in asked for is longer than the buffer.
+                self._queue.clear()
+                self._queued = 0
+                self._underruns = 0
+                buffer_ms = self.config.get("playback_buffer_ms", 200)
+                pad = self._samples(max(0, self.config.get("ptt_lead_in_ms", 0) - buffer_ms))
+                self._start_target = pad + self._samples(buffer_ms)
+                self._push(zeros(pad, dtype=short))
+                self._state = "buffering"
+            self._cond.notify()
 
     def on_audio_frame(self, received):
         if self.decoder is None or not received or received[0] != 1:
@@ -806,22 +947,39 @@ class IncomingAudioHandler:
         except Exception as ex:
             LOG.error("Opus decode error: %s", ex)
             return
-        vol_adjust = self.config["audio_output_volume"] / max(1, self.config["audio_output_channels"])
-        np_audio = repeat(frombuffer(audio, dtype=short), self.config["audio_output_channels"]) * vol_adjust
-        np_audio = self.resampler.process(np_audio.astype(short))
-        try:
-            self.audio_output_stream.write(np_audio.tobytes())
-        except Exception as ex:
-            LOG.error("Playback write error: %s", ex)
+        mono = frombuffer(audio, dtype=short).astype(float)
+        if self.highpass is not None:
+            mono = self.highpass.process(mono)
+        mono *= self.config["audio_output_volume"] / self.channels
+        # resample the mono signal, then interleave (resampling an interleaved
+        # buffer as if it were mono smears the channels together)
+        out = self.resampler.process(clip(rint(mono), -32768, 32767).astype(short))
+        if self.channels > 1:
+            out = repeat(out, self.channels)
+        with self._cond:
+            self._push(out)
+            self._cond.notify()
 
     def on_stream_end(self):
         if self.decoder is None:
             return
         LOG.info("end of bytes stream")
         self._destroy_decoder()
-        self._schedule_ptt_release()
+        with self._cond:
+            if self._state == "idle":
+                release_now = True
+            else:
+                self._ending = True  # playback thread releases PTT once the queue drains
+                release_now = False
+            self._cond.notify()
+        if release_now:
+            self._schedule_ptt_release()
 
     def shutdown(self):
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        self._player.join(timeout=2)
         with self._lock:
             if self._ptt_off_timer:
                 self._ptt_off_timer.cancel()
