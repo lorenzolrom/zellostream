@@ -136,3 +136,4 @@ privatekey.pem
 core*
 venv/
 .vscode/
+audio-samples/

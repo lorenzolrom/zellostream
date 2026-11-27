@@ -7,7 +7,7 @@ import time
 import logging
 import shlex
 import pyaudio
-from numpy import frombuffer, array, repeat, short, concatenate
+from numpy import frombuffer, array, repeat, short, concatenate, zeros, clip, rint, arange, where
 import opuslib
 from Crypto.PublicKey import RSA
 from Crypto.Signature import pkcs1_15
@@ -59,6 +59,63 @@ class Resampler:
         if not self.enabled or len(data) == 0:
             return data.astype(short)
         return self._stream.resample_chunk(data.astype(short), last=False).astype(short)
+
+
+class PeriodicNoiseCanceller:
+    """Removes noise that repeats exactly every 1/period_hz seconds.
+
+    CM108-based USB interfaces (RIM Lite, RIM Max, etc.) pick up the USB
+    1 ms frame clock as a 1 kHz buzz plus harmonics. The device's audio
+    clock is locked to that frame clock, so at 48 kHz the buzz repeats
+    every 48 samples exactly. We keep a slow running average of one period
+    and subtract it: the buzz averages into the template, voice does not.
+    The result is a set of very narrow (~1 Hz) notches at the buzz
+    harmonics, so voice is essentially untouched."""
+
+    def __init__(self, sample_rate, period_hz=1000, time_constant=0.25):
+        period = sample_rate / period_hz
+        if period != int(period) or period < 2:
+            raise ConfigException(
+                "usb_buzz_cancel needs audio_input_sample_rate to be a multiple of usb_buzz_hz "
+                "(e.g. 48000 with 1000)")
+        self.period = int(period)
+        self.alpha = 1.0 / max(1.0, time_constant * period_hz)  # update weight per period
+        self.template = zeros(self.period)
+        self.pos = 0
+        self._mats = {}  # periods-per-chunk -> (template weights, decay) for the fast path
+
+    def _weights(self, m):
+        # The template update T[j+1] = (1-a) T[j] + a x[j] unrolled over m periods,
+        # so a whole chunk is one matrix product instead of a Python loop per period.
+        if m not in self._mats:
+            a, b = self.alpha, 1.0 - self.alpha
+            j = arange(m)
+            diff = j[:, None] - 1 - j[None, :]
+            w = where(diff >= 0, a * b ** clip(diff, 0, None), 0.0)  # weight of x[k] in T[j]
+            self._mats[m] = (w, b ** j, b ** m, a * b ** (m - 1 - j))
+        return self._mats[m]
+
+    def process(self, data):
+        x = data.astype(float)
+        n, p = len(x), self.period
+        if self.pos == 0 and n and n % p == 0:
+            m = n // p
+            w, decay, decay_end, w_end = self._weights(m)
+            xs = x.reshape(m, p)
+            t = decay[:, None] * self.template[None, :] + w @ xs  # template before each period
+            self.template = decay_end * self.template + w_end @ xs
+            return clip(rint((xs - t).ravel()), -32768, 32767).astype(short)
+        out = x.copy()
+        n, i, p = len(x), 0, self.period
+        while i < n:
+            k = min(p - self.pos, n - i)
+            t = self.template[self.pos:self.pos + k]
+            seg = x[i:i + k]
+            out[i:i + k] = seg - t
+            t += self.alpha * (seg - t)  # in-place update of the template slice
+            self.pos = (self.pos + k) % p
+            i += k
+        return clip(rint(out), -32768, 32767).astype(short)
 
 
 class FrameAccumulator:
@@ -128,6 +185,13 @@ def get_config():
     config["cor_serial_port"] = configdata.get("cor_serial_port")  # optional; when set, use CTS instead of VOX
     config["cor_cts_invert"] = configdata.get("cor_cts_invert", False)  # invert CTS logic if needed
     config["cor_cts_debounce_ms"] = int(configdata.get("cor_cts_debounce_ms", 30))
+    # optional: cancel the 1 kHz USB frame buzz that CM108-based RIMs add to the input
+    config["usb_buzz_canceller"] = None
+    if configdata.get("usb_buzz_cancel", False):
+        config["usb_buzz_canceller"] = PeriodicNoiseCanceller(
+            int(config["audio_input_sample_rate"]),
+            period_hz=configdata.get("usb_buzz_hz", 1000),
+            time_constant=configdata.get("usb_buzz_time_constant", 0.25))
 
     # Zello WS URL & auth
     zello_work = configdata.get("zello_work_account_name")
@@ -322,6 +386,9 @@ def record_chunk(config, stream, resampler, channel="mono"):
 
     input_channels = max(1, int(config.get("audio_input_channels", 1)))
     zello_data = _select_channel(data, input_channels, channel)
+    canceller = config.get("usb_buzz_canceller")
+    if canceller is not None:
+        zello_data = canceller.process(zello_data)
     return resampler.process(zello_data)
 
 
