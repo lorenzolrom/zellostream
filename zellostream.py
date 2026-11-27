@@ -700,6 +700,17 @@ class IncomingAudioHandler:
         self._lock = RLock()
         self._ptt_off_timer = None
 
+    def _destroy_decoder(self):
+        # opuslib decoder states are raw ctypes pointers with no
+        # finalizer -- dropping the Python reference alone leaks the
+        # underlying C allocation (~18KB) on every transmission.
+        if self.decoder is not None:
+            try:
+                opuslib.api.decoder.destroy(self.decoder)
+            except Exception as ex:
+                LOG.error("Opus decoder destroy failed: %s", ex)
+            self.decoder = None
+
     def on_stream_start(self, start_data):
         if "codec_header" not in start_data:
             return
@@ -709,6 +720,7 @@ class IncomingAudioHandler:
         frames_per_buffer = b64x[2]
         frame_duration = b64x[3]
 
+        self._destroy_decoder()
         self.zello_chunk = (sample_rate * packet_duration) // 1000
         self.decoder = create_decoder(sample_rate)
         self.resampler = Resampler(sample_rate, self.config["audio_output_sample_rate"])
@@ -739,7 +751,7 @@ class IncomingAudioHandler:
         if self.decoder is None:
             return
         LOG.info("end of bytes stream")
-        self.decoder = None
+        self._destroy_decoder()
         self._schedule_ptt_release()
 
     def shutdown(self):
@@ -748,6 +760,7 @@ class IncomingAudioHandler:
                 self._ptt_off_timer.cancel()
                 self._ptt_off_timer = None
         self._do_ptt_off()
+        self._destroy_decoder()
 
     def _assert_ptt(self):
         with self._lock:
