@@ -191,6 +191,11 @@ def get_config():
     config["ptt_lead_in_ms"] = configdata.get("ptt_lead_in_ms", 0)  # silence after PTT before audio
     config["ptt_tail_ms"] = configdata.get("ptt_tail_ms", 100)  # silence after audio before PTT off
     config["radio_tx_highpass_hz"] = configdata.get("radio_tx_highpass_hz", 0)  # 0 = off
+    config["min_incoming_ms"] = configdata.get("min_incoming_ms", 0)  # drop shorter Zello streams, don't key
+    # half duplex: mute VOX while playing Zello audio and for vox_holdoff_ms after PTT drops
+    config["vox_mute_during_playback"] = configdata.get("vox_mute_during_playback", True)
+    config["vox_holdoff_ms"] = configdata.get("vox_holdoff_ms", 1500)
+    config["vox_attack_ms"] = configdata.get("vox_attack_ms", 0)  # audio must last this long to open VOX
     # optional: cancel the 1 kHz USB frame buzz that CM108-based RIMs add to the input
     config["usb_buzz_canceller"] = None
     if configdata.get("usb_buzz_cancel", False):
@@ -785,10 +790,12 @@ class IncomingAudioHandler:
     The reader thread decodes each packet and queues it. A separate playback
     thread feeds the sound card from that queue, so network jitter is
     absorbed by a small buffer (playback_buffer_ms) instead of turning into
-    gaps on the air. On a new stream PTT goes on first, and ptt_lead_in_ms of
-    silence is played before the audio so the radio is up (and receivers
-    open) before the first word. PTT is released only after the queue has
-    played out, plus ptt_tail_ms so the last syllable leaves the sound card."""
+    gaps on the air. PTT is keyed only once the buffer has filled (so a
+    stream shorter than min_incoming_ms can be dropped without ever keying),
+    then ptt_lead_in_ms of silence is played so the radio is up (and
+    receivers open) before the first word. PTT is released only after the
+    queue has played out, plus ptt_tail_ms so the last syllable leaves the
+    sound card. vox_suppressed() lets the VOX side stay quiet meanwhile."""
 
     BLOCK_SECONDS = 0.02  # playback write size
     MAX_BUFFER_SECONDS = 2.0  # cap on queued audio; oldest is dropped beyond this
@@ -813,12 +820,26 @@ class IncomingAudioHandler:
         self._ending = False
         self._start_target = 0
         self._underruns = 0
+        self._stream_audio = 0  # real (non-padding) samples queued for the current key-up
+        self._busy = False  # an incoming stream is buffering/playing, or PTT is up
+        self._last_release = 0.0  # time.monotonic() of the last PTT release
         self._stop = Event()
         self._player = Thread(target=self._playback_run, name="playback", daemon=True)
         self._player.start()
 
     def _samples(self, ms):
         return int(self.out_rate * ms / 1000.0) * self.channels
+
+    def vox_suppressed(self):
+        """True while the gateway is transmitting Zello audio, and for
+        vox_holdoff_ms after it unkeys (the radio's TX->RX transition puts a
+        squelch tail / noise burst on the RX audio line)."""
+        if not self.config.get("vox_mute_during_playback", True):
+            return False
+        if self._busy:
+            return True
+        holdoff = self.config.get("vox_holdoff_ms", 1500) / 1000.0
+        return time.monotonic() - self._last_release < holdoff
 
     def _push(self, audio):
         """Queue int16 interleaved samples for playback. Caller holds _cond."""
@@ -850,6 +871,7 @@ class IncomingAudioHandler:
         silence = zeros(self.block, dtype=short)
         while not self._stop.is_set():
             release = False
+            lead_in = 0
             with self._cond:
                 while not self._stop.is_set() and (
                         self._state == "idle" or
@@ -857,8 +879,26 @@ class IncomingAudioHandler:
                     self._cond.wait(0.5)
                 if self._stop.is_set():
                     break
+                if self._state == "buffering":
+                    min_samples = self._samples(self.config.get("min_incoming_ms", 0))
+                    if self._ending and self._stream_audio < min_samples:
+                        # A blip (e.g. another gateway's squelch tail): don't key the radio for it.
+                        LOG.info("dropped %d ms incoming stream (shorter than min_incoming_ms)",
+                                 int(1000 * self._stream_audio / self.channels / self.out_rate))
+                        self._queue.clear()
+                        self._queued = 0
+                        self._state = "idle"
+                        self._ending = False
+                        self._busy = False
+                        continue
+                    # Key the radio only now that there is audio to play. The
+                    # lead-in silence gives it (and receivers) time to come up.
+                    self._assert_ptt()
+                    lead_in = self._samples(self.config.get("ptt_lead_in_ms", 0))
                 self._state = "playing"
-                if self._queued:
+                if lead_in:
+                    chunk = zeros(lead_in, dtype=short)
+                elif self._queued:
                     chunk = self._take(self.block)
                 elif self._ending:
                     self._state = "idle"
@@ -922,19 +962,17 @@ class IncomingAudioHandler:
             sample_rate, frames_per_buffer, frame_duration, packet_duration
         )
         with self._cond:
-            self._assert_ptt()
             self._ending = False
+            self._busy = True
             if self._state == "idle":
-                # Fresh key-up. PTT is already on while the jitter buffer fills,
-                # so that wait counts toward the lead-in; only pad with silence
-                # if the lead-in asked for is longer than the buffer.
+                # Fresh key-up: fill the jitter buffer first. PTT is keyed by the
+                # playback thread once there is audio to play (see _playback_run),
+                # so a blip shorter than min_incoming_ms never keys the radio.
                 self._queue.clear()
                 self._queued = 0
                 self._underruns = 0
-                buffer_ms = self.config.get("playback_buffer_ms", 200)
-                pad = self._samples(max(0, self.config.get("ptt_lead_in_ms", 0) - buffer_ms))
-                self._start_target = pad + self._samples(buffer_ms)
-                self._push(zeros(pad, dtype=short))
+                self._stream_audio = 0
+                self._start_target = self._samples(self.config.get("playback_buffer_ms", 200))
                 self._state = "buffering"
             self._cond.notify()
 
@@ -958,6 +996,7 @@ class IncomingAudioHandler:
             out = repeat(out, self.channels)
         with self._cond:
             self._push(out)
+            self._stream_audio += len(out)
             self._cond.notify()
 
     def on_stream_end(self):
@@ -967,13 +1006,11 @@ class IncomingAudioHandler:
         self._destroy_decoder()
         with self._cond:
             if self._state == "idle":
-                release_now = True
+                # nothing buffered or playing, so PTT is not up for this stream
+                self._busy = False
             else:
-                self._ending = True  # playback thread releases PTT once the queue drains
-                release_now = False
+                self._ending = True  # playback thread plays out (or drops) and releases PTT
             self._cond.notify()
-        if release_now:
-            self._schedule_ptt_release()
 
     def shutdown(self):
         self._stop.set()
@@ -1012,6 +1049,10 @@ class IncomingAudioHandler:
     def _do_ptt_off(self):
         with self._lock:
             self._ptt_off_timer = None
+        with self._cond:
+            self._last_release = time.monotonic()  # starts the VOX holdoff
+            if self._state == "idle":
+                self._busy = False
         try:
             set_ptt_serial(self.config, False)
         except Exception as ex:
@@ -1106,11 +1147,15 @@ def capture_thread_run(config, stop_event, tx_queue, resampler, audio_input_stre
             _queue_put_drop_oldest(tx_queue, frame, warn_state)
 
 
-def tx_thread_run(config, conn, pending, stop_event, tx_queue):
+def tx_thread_run(config, conn, pending, stop_event, tx_queue, incoming=None):
     enc = create_encoder(config)
     zello_chunk = int(config["zello_sample_rate"] * CHUNK_SECONDS)
     cor_mode = bool(config.get("cor_serial_port"))
     hang_chunks = config["vox_silence_time"] * (1 / CHUNK_SECONDS)
+    # VOX must see audio above threshold for this long before it opens a stream;
+    # the chunks heard meanwhile are kept and sent first so no speech is lost.
+    attack_chunks = max(1, -(-int(config.get("vox_attack_ms", 0)) // int(CHUNK_SECONDS * 1000)))
+    preroll = []
     packet_id = 0  # packet ID is only used in server to client - populate with zeros for client to server direction
 
     active = False
@@ -1119,6 +1164,7 @@ def tx_thread_run(config, conn, pending, stop_event, tx_queue):
     session_timer = 0.0
     backoff = 2.0
     MAX_BACKOFF = 20.0
+    was_suppressed = False
 
     def stop_active():
         nonlocal active, stream_id
@@ -1127,6 +1173,30 @@ def tx_thread_run(config, conn, pending, stop_event, tx_queue):
             stop_stream(conn, stream_id)
         active = False
         stream_id = None
+
+    def send_audio(chunk):
+        """Encode and send one chunk on the open stream. Returns False (and
+        drops the stream) if the send failed."""
+        nonlocal active, stream_id
+        raw = chunk.tobytes()
+        out = opuslib.api.encoder.encode(enc, raw, zello_chunk, len(raw) * 2)
+        send_data = bytearray(array([1]).astype(">u1").tobytes())
+        send_data += array([stream_id]).astype(">u4").tobytes()
+        send_data += array([packet_id]).astype(">u4").tobytes()
+        send_data += out
+        try:
+            if not conn.send_binary(send_data):
+                LOG.warning("Binary send error")
+                active = False
+                stream_id = None
+                return False
+        except Exception as ex:
+            LOG.error("Zello error %s", ex)
+            conn.mark_disconnected()
+            active = False
+            stream_id = None
+            return False
+        return True
 
     try:
         while not stop_event.is_set():
@@ -1139,17 +1209,34 @@ def tx_thread_run(config, conn, pending, stop_event, tx_queue):
             cor_active = cor_mode and bool(config.get("cor_active_event") and config["cor_active_event"].is_set())
             triggered = (cor_mode and cor_active) or (not cor_mode and level > config["audio_threshold"])
 
+            # Half duplex: while we're playing Zello audio to the radio (and for
+            # vox_holdoff_ms after PTT drops) whatever the RIM input hears is our
+            # own transmission or the radio's TX->RX squelch tail, not a caller.
+            # Sending it would echo back to every other gateway on the channel.
+            suppressed = (not active) and incoming is not None and incoming.vox_suppressed()
+            if suppressed:
+                if triggered and not was_suppressed:
+                    LOG.debug("VOX muted: radio is transmitting or in holdoff")
+                triggered = False
+            was_suppressed = suppressed
+
             if not active:
                 if not triggered:
+                    preroll.clear()
+                    continue
+                preroll.append(data)
+                if len(preroll) < attack_chunks:
                     continue
                 LOG.info("COR active -> TX" if cor_mode else "Audio on")
                 if not conn.connected.is_set():
                     LOG.warning("Cannot establish connection")
+                    preroll.clear()
                     stop_event.wait(1)
                     continue
                 stream_id = start_stream(config, conn, pending)
                 if not stream_id:
                     LOG.warning("Cannot start stream, backing off %.0fs", backoff)
+                    preroll.clear()
                     stop_event.wait(backoff)
                     backoff = min(backoff * 2, MAX_BACKOFF)
                     continue
@@ -1158,6 +1245,13 @@ def tx_thread_run(config, conn, pending, stop_event, tx_queue):
                 active = True
                 quiet_samples = 0
                 session_timer = time.time()
+                # send what VOX heard during the attack window before this chunk
+                for early in preroll[:-1]:
+                    if not send_audio(early):
+                        break
+                preroll.clear()
+                if not active:
+                    continue
 
             if time.time() - session_timer > 30:
                 LOG.info("Timer break")
@@ -1172,26 +1266,8 @@ def tx_thread_run(config, conn, pending, stop_event, tx_queue):
                 backoff = 2.0
                 session_timer = time.time()
 
-            if len(data) > 0:
-                data2 = data.tobytes()
-                out = opuslib.api.encoder.encode(enc, data2, zello_chunk, len(data2) * 2)
-                send_data = bytearray(array([1]).astype(">u1").tobytes())
-                send_data += array([stream_id]).astype(">u4").tobytes()
-                send_data += array([packet_id]).astype(">u4").tobytes()
-                send_data += out
-                try:
-                    nbytes = conn.send_binary(send_data)
-                    if not nbytes:
-                        LOG.warning("Binary send error")
-                        active = False
-                        stream_id = None
-                        continue
-                except Exception as ex:
-                    LOG.error("Zello error %s", ex)
-                    conn.mark_disconnected()
-                    active = False
-                    stream_id = None
-                    continue
+            if len(data) > 0 and not send_audio(data):
+                continue
 
             if cor_mode:
                 if not cor_active:
@@ -1288,7 +1364,7 @@ def main():
         Thread(target=capture_thread_run, name="capture",
                args=(config, stop_event, tx_queue, capture_resampler, audio_input_stream)),
         Thread(target=tx_thread_run, name="tx",
-               args=(config, conn, pending, stop_event, tx_queue)),
+               args=(config, conn, pending, stop_event, tx_queue, incoming)),
         Thread(target=reader_thread_run, name="reader",
                args=(config, conn, pending, stop_event, incoming)),
     ]
