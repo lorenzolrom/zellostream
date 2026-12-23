@@ -186,14 +186,15 @@ def get_config():
     config["cor_serial_port"] = configdata.get("cor_serial_port")  # optional; when set, use CTS instead of VOX
     config["cor_cts_invert"] = configdata.get("cor_cts_invert", False)  # invert CTS logic if needed
     config["cor_cts_debounce_ms"] = int(configdata.get("cor_cts_debounce_ms", 30))
-    # Zello -> radio playback
-    config["playback_buffer_ms"] = configdata.get("playback_buffer_ms", 200)  # jitter buffer
+    # Zello -> radio playback. All opt-in: with none of these set, playback and
+    # PTT timing work as they always have (see IncomingAudioHandler).
+    config["playback_buffer_ms"] = configdata.get("playback_buffer_ms", 0)  # jitter buffer
     config["ptt_lead_in_ms"] = configdata.get("ptt_lead_in_ms", 0)  # silence after PTT before audio
-    config["ptt_tail_ms"] = configdata.get("ptt_tail_ms", 100)  # silence after audio before PTT off
+    config["ptt_tail_ms"] = configdata.get("ptt_tail_ms", 0)  # silence after audio before PTT off
     config["radio_tx_highpass_hz"] = configdata.get("radio_tx_highpass_hz", 0)  # 0 = off
     config["min_incoming_ms"] = configdata.get("min_incoming_ms", 0)  # drop shorter Zello streams, don't key
     # half duplex: mute VOX while playing Zello audio and for vox_holdoff_ms after PTT drops
-    config["vox_mute_during_playback"] = configdata.get("vox_mute_during_playback", True)
+    config["vox_mute_during_playback"] = configdata.get("vox_mute_during_playback", False)
     config["vox_holdoff_ms"] = configdata.get("vox_holdoff_ms", 1500)
     config["vox_attack_ms"] = configdata.get("vox_attack_ms", 0)  # audio must last this long to open VOX
     # optional: cancel the 1 kHz USB frame buzz that CM108-based RIMs add to the input
@@ -787,7 +788,13 @@ class HighPassFIR:
 class IncomingAudioHandler:
     """Decodes+plays a Zello->radio stream and drives PTT.
 
-    The reader thread decodes each packet and queues it. A separate playback
+    Direct mode (default): PTT is keyed as soon as the stream starts, each
+    packet is written to the sound card as it arrives, and PTT is released
+    ptt_off_delay after the stream ends.
+
+    Buffered mode (when playback_buffer_ms, ptt_lead_in_ms, ptt_tail_ms or
+    min_incoming_ms is set): the reader thread decodes each packet and queues
+    it. A separate playback
     thread feeds the sound card from that queue, so network jitter is
     absorbed by a small buffer (playback_buffer_ms) instead of turning into
     gaps on the air. PTT is keyed only once the buffer has filled (so a
@@ -824,8 +831,12 @@ class IncomingAudioHandler:
         self._busy = False  # an incoming stream is buffering/playing, or PTT is up
         self._last_release = 0.0  # time.monotonic() of the last PTT release
         self._stop = Event()
-        self._player = Thread(target=self._playback_run, name="playback", daemon=True)
-        self._player.start()
+        self.buffered = any(config.get(key, 0) for key in (
+            "playback_buffer_ms", "ptt_lead_in_ms", "ptt_tail_ms", "min_incoming_ms"))
+        self._player = None
+        if self.buffered:
+            self._player = Thread(target=self._playback_run, name="playback", daemon=True)
+            self._player.start()
 
     def _samples(self, ms):
         return int(self.out_rate * ms / 1000.0) * self.channels
@@ -834,7 +845,7 @@ class IncomingAudioHandler:
         """True while the gateway is transmitting Zello audio, and for
         vox_holdoff_ms after it unkeys (the radio's TX->RX transition puts a
         squelch tail / noise burst on the RX audio line)."""
-        if not self.config.get("vox_mute_during_playback", True):
+        if not self.config.get("vox_mute_during_playback", False):
             return False
         if self._busy:
             return True
@@ -909,7 +920,7 @@ class IncomingAudioHandler:
                     chunk = silence  # network is late: keep the device fed instead of underrunning
                     self._underruns += 1
             if release:
-                tail = zeros(self._samples(self.config.get("ptt_tail_ms", 100)), dtype=short)
+                tail = zeros(self._samples(self.config.get("ptt_tail_ms", 0)), dtype=short)
                 self._write(tail)
                 if self._underruns:
                     LOG.info("playback: filled %d x %d ms of late audio with silence",
@@ -961,6 +972,10 @@ class IncomingAudioHandler:
             "start of bytes stream: sample_rate: %d frames_per_buffer: %d frame_duration: %d packet_duration: %d",
             sample_rate, frames_per_buffer, frame_duration, packet_duration
         )
+        if not self.buffered:
+            self._busy = True
+            self._assert_ptt()
+            return
         with self._cond:
             self._ending = False
             self._busy = True
@@ -972,7 +987,7 @@ class IncomingAudioHandler:
                 self._queued = 0
                 self._underruns = 0
                 self._stream_audio = 0
-                self._start_target = self._samples(self.config.get("playback_buffer_ms", 200))
+                self._start_target = self._samples(self.config.get("playback_buffer_ms", 0))
                 self._state = "buffering"
             self._cond.notify()
 
@@ -985,6 +1000,11 @@ class IncomingAudioHandler:
         except Exception as ex:
             LOG.error("Opus decode error: %s", ex)
             return
+        if not self.buffered and self.highpass is None:
+            vol_adjust = self.config["audio_output_volume"] / self.channels
+            np_audio = repeat(frombuffer(audio, dtype=short), self.channels) * vol_adjust
+            self._write(self.resampler.process(np_audio.astype(short)))
+            return
         mono = frombuffer(audio, dtype=short).astype(float)
         if self.highpass is not None:
             mono = self.highpass.process(mono)
@@ -994,6 +1014,9 @@ class IncomingAudioHandler:
         out = self.resampler.process(clip(rint(mono), -32768, 32767).astype(short))
         if self.channels > 1:
             out = repeat(out, self.channels)
+        if not self.buffered:
+            self._write(out)
+            return
         with self._cond:
             self._push(out)
             self._stream_audio += len(out)
@@ -1004,6 +1027,9 @@ class IncomingAudioHandler:
             return
         LOG.info("end of bytes stream")
         self._destroy_decoder()
+        if not self.buffered:
+            self._schedule_ptt_release()
+            return
         with self._cond:
             if self._state == "idle":
                 # nothing buffered or playing, so PTT is not up for this stream
@@ -1016,7 +1042,8 @@ class IncomingAudioHandler:
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
-        self._player.join(timeout=2)
+        if self._player is not None:
+            self._player.join(timeout=2)
         with self._lock:
             if self._ptt_off_timer:
                 self._ptt_off_timer.cancel()
