@@ -38,11 +38,17 @@ For Zello Work network:
 - in_channel_config: Channel to send. "mono" for mono device. "left", "right" or "mix" for stereo device. Default: mono
 - audio_output_sample_rate: Sample rate of the output audio device (samples per seconds). Default: 48000
 - audio_output_channels: Number of audio channels in the output device. 1 for mono, 2 for stereo. Default 1
+- audio_output_volume: Volume multiplier for Zello -> radio audio. Default 1
 - output_pulse_name: Used to re-route output to a Pulseaudio device. This is the name of the device.  Not applicable on Windows.
   - Use list_devices_pulseaudio.py to find the right device name
 - ptt_on_command: Optional command to execute to turn host PTT on when receiving audio from Zello. It is in the form of a list of command followed by its arguments
 - ptt_off_command: Optional command to execute to turn host PTT off when audio from Zello has finished. It is in the form of a list of command followed by its arguments
 - ptt_off_delay: Delay in seconds applied before sending the PTT off command. Covers possible delay to play the stream entirely. Default 2 seconds.
+- ptt_serial_port: Serial port whose RTS line keys the radio, e.g. "/dev/ttyUSB0" or "COM3". Leave unset to disable serial PTT
+- ptt_rts_invert: Set to true if the interface needs RTS low to key. Default false
+- cor_serial_port: Serial port whose CTS line signals that the radio is receiving. When set, it is used instead of VOX (audio_threshold). May be the same port as ptt_serial_port. Unset by default
+- cor_cts_invert: Set to true if CTS is low while the radio is receiving. Default false
+- cor_cts_debounce_ms: How long CTS must hold a new state before it counts, in milliseconds. Default 30
 - logging_level: Set Python logging module to this level. Can be "critial", "error", "warning", "info" or "debug". Default "warning".
 - TGID_in_stream: Only used when audio_source is set to "UDP". When true, a four-byte talkgroup ID is expected prior to the audio data in each incoming UDP packet and only the talkgroup specified in TGID_to_play will be streamed.  Default is false.
 - TGID_to_play: Only used when audio_source is set to "UDP". When TGID_in_stream is set to true, the integer in this field specifies which talkgroup ID will be streamed. Default 70000
@@ -185,3 +191,73 @@ sudo systemctl stop zellostream.service
 sudo systemctl disable zellostream.service
 
 ```
+
+## Using a Repeater Builder RIM (CM108 USB interface)
+
+These interfaces are a USB sound card with PTT on a GPIO pin instead of a serial port. The files in `contrib/rim` add PTT and a reliable start at boot. They have been used with a RIM Max (USB ID `0d8c:013a`) on Debian 13.
+
+| File | Purpose |
+|---|---|
+| `rim_ptt.py` | Keys (`on`) or unkeys (`off`) the radio. |
+| `99-rim.rules` | udev rule: gives the `plugdev` group access and creates `/dev/hidraw_rim0`, whichever USB port is used. |
+| `zellostream-wait-ready` | Waits up to 45 s at boot for PulseAudio, the USB sound card and clock sync, then starts anyway. |
+| `zellostream.service` | systemd unit that uses the files above. Use it instead of the unit in the previous section. |
+
+The files assume user `pi` with user ID 1000 and the app in `/home/pi/zellostream`; edit the unit if yours differ. If `lsusb` shows a different product ID than `013a`, edit the udev rule.
+
+Install the app and its dependencies first, then:
+
+```
+cd /home/pi/zellostream
+sudo usermod -aG dialout,plugdev,audio pi
+sudo loginctl enable-linger pi
+sudo install -m 644 contrib/rim/99-rim.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=hidraw --action=add
+sudo install -m 755 contrib/rim/zellostream-wait-ready /usr/local/bin/
+sudo install -m 644 contrib/rim/zellostream.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable zellostream.service
+```
+
+Log out and back in so the group change applies. This keys the radio for one second:
+
+```
+python3 contrib/rim/rim_ptt.py on; sleep 1; python3 contrib/rim/rim_ptt.py off
+```
+
+Add these to `config.json`, along with your Zello settings:
+
+```
+"input_pulse_name": "alsa_input.usb-C-Media_Electronics_Inc._USB_PnP_Sound_Device-00.mono-fallback",
+"output_pulse_name": "alsa_output.usb-C-Media_Electronics_Inc._USB_PnP_Sound_Device-00.analog-stereo",
+"audio_input_sample_rate": 48000,
+"audio_output_sample_rate": 48000,
+"audio_output_volume": 0.4,
+"usb_buzz_cancel": true,
+"radio_tx_highpass_hz": 300,
+"ptt_on_command": ["/usr/bin/python3", "/home/pi/zellostream/contrib/rim/rim_ptt.py", "on"],
+"ptt_off_command": ["/usr/bin/python3", "/home/pi/zellostream/contrib/rim/rim_ptt.py", "off"],
+"ptt_off_delay": 0,
+"playback_buffer_ms": 400,
+"ptt_lead_in_ms": 500,
+"ptt_tail_ms": 100
+```
+
+Use list_devices_pulseaudio.py to confirm the device names. The buzz canceller also needs PulseAudio itself to run at 48 kHz. Put this in `~/.config/pulse/daemon.conf`, then run `systemctl --user restart pulseaudio`:
+
+```
+default-sample-rate = 48000
+alternate-sample-rate = 48000
+```
+
+If more than one radio gateway shares the Zello channel, also add these so the gateways don't echo each other:
+
+```
+"vox_mute_during_playback": true,
+"vox_holdoff_ms": 1500,
+"vox_attack_ms": 150,
+"min_incoming_ms": 300
+```
+
+Then start it with `sudo systemctl start zellostream.service`.

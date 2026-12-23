@@ -1,0 +1,2 @@
+# CM108-based RIM (MAXTRAC-RIM): let pi (plugdev) drive PTT over HID, stable name
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0d8c", ATTRS{idProduct}=="013a", MODE="0660", GROUP="plugdev", SYMLINK+="hidraw_rim0"

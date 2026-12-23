@@ -1,0 +1,26 @@
+[Unit]
+Description=Zello Stream Service
+After=sound.target network-online.target time-sync.target user@1000.service
+Wants=network-online.target user@1000.service
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/zellostream
+# wait (max 45 s) for pi's PulseAudio, the RIM sound card and NTP sync
+ExecStartPre=/usr/local/bin/zellostream-wait-ready
+ExecStart=/home/pi/zellostream/.venv/bin/python3 /home/pi/zellostream/zellostream.py
+# make sure the RIM is unkeyed if the app dies mid-transmission
+ExecStopPost=/usr/bin/python3 /home/pi/zellostream/contrib/rim/rim_ptt.py off
+Restart=always
+RestartSec=5
+TimeoutStartSec=90
+
+# user context & audio sockets (PulseAudio runs as pi via linger)
+Environment=HOME=/home/pi
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PULSE_RUNTIME_PATH=/run/user/1000/pulse
+
+[Install]
+WantedBy=multi-user.target

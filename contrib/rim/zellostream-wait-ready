@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs as ExecStartPre (as pi) before zellostream. At boot the system service can
+# start before pi's PulseAudio, the USB RIM sound card, or the clock (NTP) are
+# ready; that made the first start fail every boot and the Zello login token get
+# rejected while the clock was wrong. Waits up to 45 s, then starts anyway.
+for i in $(seq 1 45); do
+    pulse=no; rim=no; clock=no
+    pactl info >/dev/null 2>&1 && pulse=yes
+    [ $pulse = yes ] && pactl list short sources 2>/dev/null | grep -q 'alsa_input\.usb' && rim=yes
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && clock=yes
+    if [ $pulse = yes ] && [ $rim = yes ] && [ $clock = yes ]; then
+        echo "zellostream-wait-ready: ready after ${i}s"
+        exit 0
+    fi
+    sleep 1
+done
+echo "zellostream-wait-ready: still not ready after 45s (pulse=$pulse rim=$rim clock=$clock), starting anyway"
+exit 0
