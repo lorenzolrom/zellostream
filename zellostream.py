@@ -641,18 +641,19 @@ def create_decoder(sample_rate):
     return opuslib.api.decoder.create_state(sample_rate, 1)
 
 
-def run_ptt_command(msg, command_list, delay):
+def run_ptt_command(msg, command_list, delay, timeout=None):
     if isinstance(command_list, str):
         command = shlex.split(command_list)
     else:
         command = [str(part) for part in command_list]
     if not command:
         LOG.warning("Skipping empty PTT command for %s", msg)
-        return
+        return False
     LOG.debug("%s after %.1f seconds", " ".join(command), delay)
     time.sleep(delay)
-    run_command = subprocess.run(command, shell=False)
+    run_command = subprocess.run(command, shell=False, timeout=timeout)
     LOG.info("%s exited with code %d", msg, run_command.returncode)
+    return run_command.returncode == 0
 
 
 def set_ptt_serial(config, enabled: bool):
@@ -904,11 +905,17 @@ class IncomingAudioHandler:
                         continue
                     # Key the radio only now that there is audio to play. The
                     # lead-in silence gives it (and receivers) time to come up.
-                    self._assert_ptt()
-                    lead_in = self._samples(self.config.get("ptt_lead_in_ms", 0))
+                    if not self._assert_ptt():
+                        self._queue.clear()
+                        self._queued = 0
+                        self._state = "idle"
+                        self._ending = False
+                        self._schedule_ptt_release()
+                        continue
+                    lead_in = self.config.get("ptt_lead_in_ms", 0) / 1000.0
                 self._state = "playing"
                 if lead_in:
-                    chunk = zeros(lead_in, dtype=short)
+                    chunk = None
                 elif self._queued:
                     chunk = self._take(self.block)
                 elif self._ending:
@@ -930,6 +937,9 @@ class IncomingAudioHandler:
                     # under this same lock, so only release if we're still idle.
                     if self._state == "idle":
                         self._schedule_ptt_release()
+                continue
+            if lead_in:
+                self._stop.wait(lead_in)
                 continue
             self._write(chunk)
 
@@ -1058,13 +1068,19 @@ class IncomingAudioHandler:
                 # cancel the release instead of chattering PTT off/on.
                 self._ptt_off_timer.cancel()
                 self._ptt_off_timer = None
-                return
+                return True
         try:
             set_ptt_serial(self.config, True)
-        except Exception as ex:
-            LOG.error("PTT (RTS) enable failed: %s", ex)
-        if self.config.get("ptt_command_support"):
-            Thread(target=run_ptt_command, args=("PTT on", self.config["ptt_on_command"], 0), daemon=True).start()
+            if self.config.get("ptt_command_support"):
+                if not self.buffered:
+                    # Direct mode runs on the reader thread: don't hold up incoming audio.
+                    Thread(target=run_ptt_command, args=("PTT on", self.config["ptt_on_command"], 0), daemon=True).start()
+                    return True
+                return run_ptt_command("PTT on", self.config["ptt_on_command"], 0, timeout=3)
+        except (OSError, subprocess.SubprocessError) as ex:
+            LOG.error("PTT enable failed: %s", ex)
+            return False
+        return True
 
     def _schedule_ptt_release(self):
         delay = self.config.get("ptt_off_delay", 2)
